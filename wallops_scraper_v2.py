@@ -9,6 +9,63 @@ from dateutil import parser as date_parser
 import unicodedata
 import os
 
+from launchbot_status import RunRecorder
+
+# Dashboard output. Override with env vars if you serve the page elsewhere,
+# e.g. LAUNCHBOT_SITE_DIR=/var/www/html/launchbot
+_HERE = os.path.dirname(os.path.abspath(__file__))
+DASHBOARD_DATA_DIR = os.environ.get("LAUNCHBOT_DATA_DIR", os.path.join(_HERE, "dashboard_data"))
+DASHBOARD_SITE_DIR = os.environ.get("LAUNCHBOT_SITE_DIR", os.path.join(_HERE, "dashboard_site"))
+
+_TZ_OFFSETS_HOURS = {"EDT": -4, "EST": -5, "CDT": -5, "CST": -6, "MDT": -6, "MST": -7,
+                     "PDT": -7, "PST": -8, "UTC": 0, "GMT": 0}
+
+
+def _launch_start_datetime(launch):
+    """Best-effort exact start time (timezone-aware) from the scraped fields.
+
+    Uses the launch date plus the FIRST clock time in the time text, e.g.
+    "5:30 a.m.-9:30 a.m. EDT". Returns None unless the date, a clock time and
+    a timezone abbreviation are all present, so the dashboard never shows a
+    guessed time.
+    """
+    date_obj, time_text = launch.get('date_obj'), launch.get('time')
+    if not date_obj or not time_text:
+        return None
+    clock = re.search(r'(\d{1,2}):(\d{2})\s*(a\.m\.|p\.m\.)', time_text, re.IGNORECASE)
+    tz = re.search(r'\b(EDT|EST|CDT|CST|MDT|MST|PDT|PST|UTC|GMT)\b', time_text, re.IGNORECASE)
+    if not clock or not tz:
+        return None
+    hour, minute = int(clock.group(1)) % 12, int(clock.group(2))
+    if clock.group(3).lower().startswith('p'):
+        hour += 12
+    offset = _TZ_OFFSETS_HOURS[tz.group(1).upper()]
+    tzinfo = datetime.timezone(datetime.timedelta(hours=offset))
+    return datetime.datetime(date_obj.year, date_obj.month, date_obj.day, hour, minute, tzinfo=tzinfo)
+
+
+def to_dashboard_launches(all_launches):
+    """Convert scraper launch dicts to the dashboard format, dropping repeats."""
+    out, seen = [], set()
+    for l in all_launches:
+        key = (l.get('mission', ''), l.get('date', ''))
+        if key in seen:
+            continue
+        seen.add(key)
+        start = _launch_start_datetime(l)
+        when = l.get('date') or ''
+        if l.get('time'):
+            when += ', ' + l['time']
+        details = ' · '.join(x for x in (l.get('vehicle'), l.get('location')) if x)
+        out.append({
+            'name': l.get('mission') or l.get('vehicle') or 'Unnamed launch',
+            'time': start,
+            'when_text': when,
+            'status': 'Time set' if l.get('time') else 'Date only',
+            'details': details,
+        })
+    return out
+
 
 # Set up logging
 def setup_logging():
@@ -86,7 +143,7 @@ def check_for_specific_launch_times():
         logging.info(f"Successfully retrieved page with status code: {response.status_code}")
     except requests.exceptions.RequestException as e:
         logging.error(f"Failed to retrieve the webpage: {e}")
-        return None, None
+        return None, None, None
 
     soup = BeautifulSoup(response.text, 'html.parser')
 
@@ -244,7 +301,7 @@ def check_for_specific_launch_times():
     else:
         logging.info("No closest launch determined")
 
-    return launches_with_specific_times, closest_launch
+    return launches_with_specific_times, closest_launch, all_launches
 
 
 def create_post_text(launch=None, closest_launch=None, has_specific_times=False, is_update=False):
@@ -318,7 +375,7 @@ def create_post_text(launch=None, closest_launch=None, has_specific_times=False,
     return post_text
 
 
-def post_to_bluesky(launches=None, closest_launch=None, has_specific_times=False):
+def post_to_bluesky(launches=None, closest_launch=None, has_specific_times=False, run=None):
     # Bluesky ATP credentials - read from environment variables
     BLUESKY_USERNAME = os.environ.get("BLUESKY_USERNAME")
     BLUESKY_PASSWORD = os.environ.get("BLUESKY_PASSWORD")
@@ -364,6 +421,8 @@ def post_to_bluesky(launches=None, closest_launch=None, has_specific_times=False
 
                                 # Create a post
                                 client.send_post(text=post_text)
+                                if run:
+                                    run.posts_sent += 1
                                 logging.info(f"Posted about launch: {launch['mission']}")
 
                                 # Sleep for a moment to avoid rate limits
@@ -381,6 +440,8 @@ def post_to_bluesky(launches=None, closest_launch=None, has_specific_times=False
 
                 # Create a post
                 client.send_post(text=post_text)
+                if run:
+                    run.posts_sent += 1
                 logging.info("Posted update about launches")
             else:
                 # Simple post when no launches found
@@ -392,6 +453,8 @@ def post_to_bluesky(launches=None, closest_launch=None, has_specific_times=False
 
                 # Create a post
                 client.send_post(text=post_text)
+                if run:
+                    run.posts_sent += 1
                 logging.info("Posted update about no launches found")
 
         return True
@@ -404,36 +467,47 @@ def main():
     # Set up logging first
     setup_logging()
 
-    logging.info("Checking for NASA Wallops launches with specific times...")
-    launches_with_specific_times, closest_launch = check_for_specific_launch_times()
+    with RunRecorder(DASHBOARD_DATA_DIR, DASHBOARD_SITE_DIR) as run:
+        logging.info("Checking for NASA Wallops launches with specific times...")
+        launches_with_specific_times, closest_launch, all_launches = check_for_specific_launch_times()
 
-    if closest_launch:
-        logging.info(f"Closest upcoming launch: {closest_launch['mission']} on {closest_launch['date']}")
-    else:
-        logging.info("No upcoming launches found")
+        if all_launches is None:
+            # NASA page could not be fetched: don't tell followers "no launches found".
+            run.fail("Could not retrieve the NASA launch schedule page")
+            logging.error("Skipping Bluesky post because the NASA schedule page could not be retrieved")
+            logging.info("=== Wallops Launch Bot Finished ===")
+            return
+        run.save_launches(to_dashboard_launches(all_launches))
 
-    if launches_with_specific_times:
-        logging.info(f"Found {len(launches_with_specific_times)} launches with specific times!")
-        for launch in launches_with_specific_times:
-            logging.info(f"Mission: {launch['mission']}")
-            logging.info(f"Time: {launch['time']}")
-            logging.info("---")
+        if closest_launch:
+            logging.info(f"Closest upcoming launch: {closest_launch['mission']} on {closest_launch['date']}")
+        else:
+            logging.info("No upcoming launches found")
 
-        # Post the launches to Bluesky
-        success = post_to_bluesky(launches_with_specific_times, closest_launch, has_specific_times=True)
-    else:
-        logging.info("No launches with specific times found on the schedule.")
+        if launches_with_specific_times:
+            logging.info(f"Found {len(launches_with_specific_times)} launches with specific times!")
+            for launch in launches_with_specific_times:
+                logging.info(f"Mission: {launch['mission']}")
+                logging.info(f"Time: {launch['time']}")
+                logging.info("---")
 
-        # Post update to Bluesky that no specific times were found
-        success = post_to_bluesky(closest_launch=closest_launch, has_specific_times=False)
+            # Post the launches to Bluesky
+            success = post_to_bluesky(launches_with_specific_times, closest_launch,
+                                      has_specific_times=True, run=run)
+        else:
+            logging.info("No launches with specific times found on the schedule.")
 
-    if success:
-        logging.info("Successfully posted to Bluesky!")
-    else:
-        logging.error("Failed to post to Bluesky. Check your credentials and try again.")
+            # Post update to Bluesky that no specific times were found
+            success = post_to_bluesky(closest_launch=closest_launch, has_specific_times=False, run=run)
 
-    logging.info("=== Wallops Launch Bot Finished ===")
+        if success:
+            logging.info("Successfully posted to Bluesky!")
+        else:
+            logging.error("Failed to post to Bluesky. Check your credentials and try again.")
+            run.fail("Bluesky posting failed (see wallops_launch_bot.log)")
+
+        logging.info("=== Wallops Launch Bot Finished ===")
 
 
 if __name__ == "__main__":
-    main()
+    main()
